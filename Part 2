@@ -1,1 +1,468 @@
+USE hospital_lab5;
+SET NAMES utf8mb4;
 
+CREATE TABLE StatsSnapshots (
+ snapshot_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ snapshot_date DATE NOT NULL DEFAULT (CURRENT_DATE),
+ total_stays INT NOT NULL,
+ discharged_count INT NOT NULL,
+ total_stay_days INT NOT NULL,
+ average_days DECIMAL(10,2) NULL,
+ min_days INT NULL,
+ max_days INT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE HospitalizationCounters (
+ department_id INT UNSIGNED PRIMARY KEY,
+ total_stays INT NOT NULL DEFAULT 0,
+ active_stays INT NOT NULL DEFAULT 0,
+ FOREIGN KEY (department_id) REFERENCES Departments(department_id) ON DELETE RESTRICT,
+ CONSTRAINT ck_hc_nonnegative CHECK (total_stays>=0 AND active_stays>=0)
+) ENGINE=InnoDB;
+INSERT INTO HospitalizationCounters(department_id,total_stays,active_stays)
+SELECT d.department_id,COUNT(h.hospitalization_id),
+       SUM(IF(h.hospitalization_id IS NOT NULL AND h.discharge_date IS NULL,1,0))
+FROM Departments d
+LEFT JOIN Wards w ON w.department_id=d.department_id
+LEFT JOIN Hospitalizations h ON h.ward_id=w.ward_id
+GROUP BY d.department_id;
+
+CREATE TABLE PatientsBackup (
+ backup_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ backup_batch CHAR(36) NOT NULL,
+ copied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ source_patient_id INT UNSIGNED NOT NULL,
+ last_name VARCHAR(60) NOT NULL,
+ first_name VARCHAR(60) NOT NULL,
+ patronymic VARCHAR(60) NULL,
+ birth_date DATE NOT NULL,
+ sex ENUM('М','Ж') NOT NULL,
+ policy_number CHAR(16) NOT NULL,
+ phone VARCHAR(25) NULL,
+ address VARCHAR(250) NOT NULL,
+ INDEX ix_patients_backup_batch(backup_batch)
+) ENGINE=InnoDB;
+
+CREATE TABLE WardsBackup (
+ backup_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ backup_batch CHAR(36) NOT NULL,
+ copied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ source_ward_id INT UNSIGNED NOT NULL,
+ department_id INT UNSIGNED NOT NULL,
+ ward_number VARCHAR(10) NOT NULL,
+ capacity TINYINT UNSIGNED NOT NULL,
+ INDEX ix_wards_backup_batch(backup_batch)
+) ENGINE=InnoDB;
+
+DELIMITER $$
+
+CREATE FUNCTION fn_count_active_in_department(p_department INT UNSIGNED)
+RETURNS INT UNSIGNED
+READS SQL DATA
+BEGIN
+ DECLARE v_count INT UNSIGNED DEFAULT 0;
+ SELECT COUNT(*) INTO v_count
+ FROM Hospitalizations h JOIN Wards w ON w.ward_id=h.ward_id
+ WHERE w.department_id=p_department AND h.discharge_date IS NULL;
+ RETURN v_count;
+END$$
+
+CREATE FUNCTION fn_count_stays_by_disease(p_disease INT UNSIGNED)
+RETURNS INT UNSIGNED
+READS SQL DATA
+BEGIN
+ DECLARE v_count INT UNSIGNED DEFAULT 0;
+ SELECT COUNT(*) INTO v_count FROM Hospitalizations
+ WHERE disease_id=p_disease;
+ RETURN v_count;
+END$$
+
+CREATE FUNCTION fn_stay_days(p_start DATE, p_end DATE)
+RETURNS INT
+DETERMINISTIC
+NO SQL
+BEGIN
+ RETURN IF(p_end IS NULL,NULL,DATEDIFF(p_end,p_start));
+END$$
+
+CREATE PROCEDURE sp_save_stay_statistics()
+MODIFIES SQL DATA
+BEGIN
+ DECLARE v_all INT DEFAULT 0;
+ DECLARE v_n INT DEFAULT 0;
+ DECLARE v_sum INT DEFAULT 0;
+ DECLARE v_avg DECIMAL(10,2);
+ DECLARE v_min INT;
+ DECLARE v_max INT;
+ SELECT COUNT(*) INTO v_all FROM Hospitalizations;
+ SELECT COUNT(*),COALESCE(SUM(DATEDIFF(discharge_date,admission_date)),0),
+        ROUND(AVG(DATEDIFF(discharge_date,admission_date)),2),
+        MIN(DATEDIFF(discharge_date,admission_date)),
+        MAX(DATEDIFF(discharge_date,admission_date))
+ INTO v_n,v_sum,v_avg,v_min,v_max
+ FROM Hospitalizations WHERE discharge_date IS NOT NULL;
+ INSERT INTO StatsSnapshots(snapshot_date,total_stays,discharged_count,
+                            total_stay_days,average_days,min_days,max_days)
+ VALUES (CURRENT_DATE,v_all,v_n,v_sum,v_avg,v_min,v_max);
+ SELECT * FROM StatsSnapshots WHERE snapshot_id=LAST_INSERT_ID();
+END$$
+
+CREATE PROCEDURE sp_find_patients(IN p_surname VARCHAR(60))
+READS SQL DATA
+BEGIN
+ SELECT patient_id,last_name,first_name,birth_date
+ FROM Patients WHERE last_name LIKE CONCAT('%',p_surname,'%')
+ ORDER BY last_name,first_name;
+END$$
+
+CREATE PROCEDURE sp_admit_hospital_patient(
+ IN p_patient INT UNSIGNED, IN p_doctor INT UNSIGNED,
+ IN p_ward INT UNSIGNED, IN p_disease INT UNSIGNED,
+ IN p_bed INT UNSIGNED, IN p_admission DATE)
+MODIFIES SQL DATA
+BEGIN
+ DECLARE v_patient INT UNSIGNED DEFAULT NULL;
+ DECLARE v_ward INT UNSIGNED DEFAULT NULL;
+ DECLARE v_capacity INT UNSIGNED DEFAULT NULL;
+ DECLARE v_ward_dept INT UNSIGNED DEFAULT NULL;
+ DECLARE v_doctor_dept INT UNSIGNED DEFAULT NULL;
+ DECLARE v_birth DATE DEFAULT NULL;
+ DECLARE v_conflict INT DEFAULT 0;
+ DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
+ START TRANSACTION;
+ SELECT patient_id,birth_date INTO v_patient,v_birth FROM Patients
+ WHERE patient_id=p_patient FOR UPDATE;
+ SELECT ward_id,capacity,department_id INTO v_ward,v_capacity,v_ward_dept
+ FROM Wards WHERE ward_id=p_ward FOR UPDATE;
+ SELECT department_id INTO v_doctor_dept FROM Doctors WHERE doctor_id=p_doctor;
+ IF v_patient IS NULL OR v_ward IS NULL OR v_birth IS NULL OR v_capacity IS NULL OR v_doctor_dept IS NULL OR p_admission IS NULL
+    OR p_admission> CURRENT_DATE OR p_admission<v_birth
+    OR p_bed IS NULL OR p_bed<1 OR p_bed>v_capacity
+    OR v_doctor_dept<>v_ward_dept THEN
+   SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Недопустимые параметры госпитализации';
+ END IF;
+ SELECT COUNT(*) INTO v_conflict FROM Hospitalizations
+ WHERE patient_id=p_patient AND
+       (discharge_date IS NULL OR discharge_date>p_admission);
+ IF v_conflict>0 THEN
+   SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='У пациента пересекаются госпитализации';
+ END IF;
+ SELECT COUNT(*) INTO v_conflict FROM Hospitalizations
+ WHERE ward_id=p_ward AND bed_number=p_bed
+   AND (discharge_date IS NULL OR discharge_date>p_admission);
+ IF v_conflict>0 THEN
+   SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Койка занята в указанную дату';
+ END IF;
+ INSERT INTO Hospitalizations(patient_id,doctor_id,ward_id,disease_id,bed_number,
+                              admission_date,discharge_date,notes)
+ VALUES (p_patient,p_doctor,p_ward,p_disease,p_bed,p_admission,NULL,'Оформлено через процедуру');
+ SET @new_hospitalization_id = LAST_INSERT_ID();
+ COMMIT;
+ SELECT @new_hospitalization_id AS hospitalization_id;
+END$$
+
+CREATE TRIGGER ai_hospitalization_counter
+AFTER INSERT ON Hospitalizations FOR EACH ROW
+BEGIN
+ DECLARE v_dept INT UNSIGNED;
+ SELECT department_id INTO v_dept FROM Wards WHERE ward_id=NEW.ward_id;
+ UPDATE HospitalizationCounters SET
+ total_stays=total_stays+1,
+ active_stays=active_stays+IF(NEW.discharge_date IS NULL,1,0)
+ WHERE department_id=v_dept;
+END$$
+
+CREATE TRIGGER ad_hospitalization_counter
+AFTER DELETE ON Hospitalizations FOR EACH ROW
+BEGIN
+ DECLARE v_dept INT UNSIGNED;
+ SELECT department_id INTO v_dept FROM Wards WHERE ward_id=OLD.ward_id;
+ UPDATE HospitalizationCounters SET
+ total_stays=total_stays-1,
+ active_stays=active_stays-IF(OLD.discharge_date IS NULL,1,0)
+ WHERE department_id=v_dept;
+END$$
+
+CREATE TRIGGER au_hospitalization_counter
+AFTER UPDATE ON Hospitalizations FOR EACH ROW
+BEGIN
+ DECLARE v_old_dep INT UNSIGNED;
+ DECLARE v_new_dep INT UNSIGNED;
+ SELECT department_id INTO v_old_dep FROM Wards WHERE ward_id=OLD.ward_id;
+ SELECT department_id INTO v_new_dep FROM Wards WHERE ward_id=NEW.ward_id;
+ IF v_old_dep=v_new_dep THEN
+   UPDATE HospitalizationCounters
+   SET active_stays=active_stays
+      +IF(NEW.discharge_date IS NULL,1,0)
+      -IF(OLD.discharge_date IS NULL,1,0)
+   WHERE department_id=v_old_dep;
+ ELSE
+   UPDATE HospitalizationCounters
+   SET total_stays=total_stays-1,
+       active_stays=active_stays-IF(OLD.discharge_date IS NULL,1,0)
+   WHERE department_id=v_old_dep;
+   UPDATE HospitalizationCounters
+   SET total_stays=total_stays+1,
+       active_stays=active_stays+IF(NEW.discharge_date IS NULL,1,0)
+   WHERE department_id=v_new_dep;
+ END IF;
+END$$
+
+CREATE PROCEDURE sp_backup_patients_cursor()
+MODIFIES SQL DATA
+BEGIN
+ DECLARE v_done BOOLEAN DEFAULT FALSE;
+ DECLARE v_id INT UNSIGNED;
+ DECLARE v_last VARCHAR(60);
+ DECLARE v_first VARCHAR(60);
+ DECLARE v_patronymic VARCHAR(60);
+ DECLARE v_birth DATE;
+ DECLARE v_sex CHAR(1);
+ DECLARE v_policy CHAR(16);
+ DECLARE v_phone VARCHAR(25);
+ DECLARE v_address VARCHAR(250);
+ DECLARE v_batch CHAR(36);
+ DECLARE cur_patients CURSOR FOR
+  SELECT patient_id,last_name,first_name,patronymic,birth_date,sex,
+         policy_number,phone,address FROM Patients ORDER BY patient_id;
+ DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done=TRUE;
+ SET v_batch=UUID();
+ OPEN cur_patients;
+ reading_loop: LOOP
+  FETCH cur_patients INTO v_id,v_last,v_first,v_patronymic,v_birth,v_sex,
+                         v_policy,v_phone,v_address;
+  IF v_done THEN LEAVE reading_loop; END IF;
+  INSERT INTO PatientsBackup(backup_batch,source_patient_id,last_name,first_name,
+                             patronymic,birth_date,sex,policy_number,phone,address)
+  VALUES(v_batch,v_id,v_last,v_first,v_patronymic,v_birth,v_sex,
+         v_policy,v_phone,v_address);
+ END LOOP;
+ CLOSE cur_patients;
+ SELECT v_batch AS backup_batch,COUNT(*) AS copied_rows
+ FROM PatientsBackup WHERE backup_batch=v_batch GROUP BY backup_batch;
+END$$
+
+CREATE PROCEDURE sp_backup_wards_cursor()
+MODIFIES SQL DATA
+BEGIN
+ DECLARE v_done BOOLEAN DEFAULT FALSE;
+ DECLARE v_id INT UNSIGNED;
+ DECLARE v_department INT UNSIGNED;
+ DECLARE v_number VARCHAR(10);
+ DECLARE v_capacity TINYINT UNSIGNED;
+ DECLARE v_batch CHAR(36);
+ DECLARE cur_wards CURSOR FOR
+  SELECT ward_id,department_id,number,capacity FROM Wards ORDER BY ward_id;
+ DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done=TRUE;
+ SET v_batch=UUID();
+ OPEN cur_wards;
+ reading_loop: LOOP
+  FETCH cur_wards INTO v_id,v_department,v_number,v_capacity;
+  IF v_done THEN LEAVE reading_loop; END IF;
+  INSERT INTO WardsBackup(backup_batch,source_ward_id,department_id,ward_number,capacity)
+  VALUES(v_batch,v_id,v_department,v_number,v_capacity);
+ END LOOP;
+ CLOSE cur_wards;
+ SELECT v_batch AS backup_batch,COUNT(*) AS copied_rows
+ FROM WardsBackup WHERE backup_batch=v_batch GROUP BY backup_batch;
+END$$
+DELIMITER ;
+
+SELECT department_id,fn_count_active_in_department(department_id) AS actual_active
+FROM Departments ORDER BY department_id;
+SELECT disease_id,fn_count_stays_by_disease(disease_id) AS total_stays
+FROM Diseases ORDER BY disease_id;
+SELECT hospitalization_id,
+       fn_stay_days(admission_date,discharge_date) AS stay_days
+FROM Hospitalizations WHERE discharge_date IS NOT NULL ORDER BY hospitalization_id LIMIT 10;
+CALL sp_save_stay_statistics();
+CALL sp_find_patients('Иван');
+CALL sp_backup_patients_cursor();
+CALL sp_backup_wards_cursor();
+SELECT * FROM HospitalizationCounters ORDER BY department_id;
+
+START TRANSACTION;
+INSERT INTO Hospitalizations(patient_id,doctor_id,ward_id,disease_id,
+                             bed_number,admission_date,discharge_date,notes)
+VALUES (1,1,2,1,2,'2026-11-01','2026-11-02','Тест триггера, откат');
+SET @trigger_test_id=LAST_INSERT_ID();
+SELECT * FROM HospitalizationCounters WHERE department_id=1;
+DELETE FROM Hospitalizations WHERE hospitalization_id=@trigger_test_id;
+SELECT * FROM HospitalizationCounters WHERE department_id=1;
+ROLLBACK;
+
+USE hospital_lab5;
+SET NAMES utf8mb4;
+CREATE TABLE IF NOT EXISTS AnalyticsRaw (
+ raw_id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ record_code VARCHAR(20),
+ department_raw VARCHAR(100),
+ patient_age_raw VARCHAR(20),
+ stay_days_raw VARCHAR(20),
+ treatment_cost_raw VARCHAR(30),
+ admission_raw VARCHAR(30)
+) ENGINE=InnoDB;
+TRUNCATE TABLE AnalyticsRaw;
+
+LOAD DATA LOCAL INFILE 'C:/REPLACE_WITH_YOUR_PATH/hospital_analytics.csv'
+INTO TABLE AnalyticsRaw
+CHARACTER SET utf8mb4
+FIELDS TERMINATED BY ';' OPTIONALLY ENCLOSED BY '"'
+LINES TERMINATED BY '\n'
+IGNORE 1 LINES
+(record_code,department_raw,patient_age_raw,stay_days_raw,
+ treatment_cost_raw,admission_raw);
+SELECT COUNT(*) AS raw_rows_loaded FROM AnalyticsRaw;
+
+USE hospital_lab5;
+SET NAMES utf8mb4;
+
+SELECT COUNT(*) AS total_rows,
+ SUM(ISNULL(NULLIF(TRIM(patient_age_raw),''))) AS missing_ages,
+ SUM(ISNULL(NULLIF(TRIM(stay_days_raw),''))) AS missing_days,
+ SUM(ISNULL(NULLIF(TRIM(treatment_cost_raw),''))) AS missing_cost,
+ SUM(ISNULL(NULLIF(TRIM(admission_raw),''))) AS missing_dates
+FROM AnalyticsRaw;
+SELECT raw_id,record_code,
+       COALESCE(NULLIF(TRIM(patient_age_raw),''),'не указан') AS age_or_text,
+       COALESCE(NULLIF(TRIM(stay_days_raw),''),'не указан') AS stay_or_text
+FROM AnalyticsRaw ORDER BY raw_id LIMIT 15;
+
+SELECT record_code,COUNT(*) AS duplicates
+FROM AnalyticsRaw GROUP BY record_code HAVING COUNT(*)>1;
+
+CREATE TABLE IF NOT EXISTS AnalyticsClean (
+ clean_id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ record_code VARCHAR(20) NOT NULL UNIQUE,
+ department_name VARCHAR(100) NOT NULL,
+ patient_age INT NULL,
+ stay_days INT NULL,
+ treatment_cost DECIMAL(12,2) NULL,
+ admission_date DATE NULL
+) ENGINE=InnoDB;
+DELETE FROM AnalyticsClean;
+INSERT INTO AnalyticsClean(record_code,department_name,patient_age,stay_days,
+                           treatment_cost,admission_date)
+SELECT record_code,
+ CASE
+  WHEN LOWER(TRIM(department_raw)) IN ('терапевтическое','терапия') THEN 'Терапевтическое'
+  WHEN LOWER(TRIM(department_raw)) IN ('кардиологическое','кардиология','кардио') THEN 'Кардиологическое'
+  WHEN LOWER(TRIM(department_raw)) IN ('неврологическое','неврология') THEN 'Неврологическое'
+  WHEN LOWER(TRIM(department_raw)) IN ('хирургическое','хирургия') THEN 'Хирургическое'
+  WHEN LOWER(TRIM(department_raw)) IN ('пульмонологическое','пульмонология','пульмо') THEN 'Пульмонологическое'
+  ELSE TRIM(department_raw) END AS department_name,
+ CASE WHEN TRIM(patient_age_raw) REGEXP '^[0-9]+$'
+      THEN CONVERT(TRIM(patient_age_raw),UNSIGNED) ELSE NULL END,
+ CASE WHEN TRIM(stay_days_raw) REGEXP '^[0-9]+$'
+      THEN CONVERT(TRIM(stay_days_raw),UNSIGNED) ELSE NULL END,
+ CASE WHEN REPLACE(TRIM(treatment_cost_raw),',','.') REGEXP '^[0-9]+([.][0-9]{1,2})?$'
+      THEN CONVERT(REPLACE(TRIM(treatment_cost_raw),',','.'),DECIMAL(12,2))
+      ELSE NULL END,
+ CASE WHEN TRIM(admission_raw) REGEXP '^[0-9]{2}[.][0-9]{2}[.][0-9]{4}$'
+      THEN STR_TO_DATE(TRIM(admission_raw),'%d.%m.%Y')
+      WHEN TRIM(admission_raw) REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+      THEN STR_TO_DATE(TRIM(admission_raw),'%Y-%m-%d')
+      ELSE NULL END
+FROM (
+ SELECT r.*,ROW_NUMBER() OVER (PARTITION BY record_code ORDER BY raw_id) AS duplicate_number
+ FROM AnalyticsRaw r
+) AS x
+WHERE duplicate_number=1 AND NULLIF(TRIM(record_code),'') IS NOT NULL;
+
+SELECT COUNT(*) AS cleaned_rows FROM AnalyticsClean;
+SELECT DISTINCT department_name FROM AnalyticsClean ORDER BY department_name;
+SELECT record_code,patient_age,stay_days,treatment_cost,admission_date
+FROM AnalyticsClean WHERE patient_age IS NULL OR stay_days IS NULL
+ OR treatment_cost IS NULL OR admission_date IS NULL ORDER BY record_code;
+
+SELECT record_code,department_name,stay_days,treatment_cost
+FROM AnalyticsClean
+WHERE stay_days>45 OR treatment_cost>200000 OR patient_age>110;
+
+SELECT COUNT(*) AS cases,
+       COUNT(stay_days) AS valid_stay_days,
+       ROUND(AVG(stay_days),2) AS mean_days,
+       ROUND(STDDEV_SAMP(stay_days),2) AS std_days,
+       SUM(stay_days) AS total_days,
+       MIN(stay_days) AS min_days, MAX(stay_days) AS max_days,
+       ROUND(AVG(treatment_cost),2) AS mean_cost
+FROM AnalyticsClean;
+
+SELECT stay_days AS mode_days,COUNT(*) AS frequency
+FROM AnalyticsClean WHERE stay_days IS NOT NULL
+GROUP BY stay_days ORDER BY frequency DESC,stay_days LIMIT 1;
+
+WITH ordered AS (
+ SELECT stay_days, ROW_NUMBER() OVER (ORDER BY stay_days) AS rn,
+        COUNT(*) OVER() AS n
+ FROM AnalyticsClean WHERE stay_days IS NOT NULL
+), positions AS (
+ SELECT 1+(MAX(n)-1)*0.25 AS p25,
+        1+(MAX(n)-1)*0.50 AS p50,
+        1+(MAX(n)-1)*0.75 AS p75 FROM ordered
+)
+SELECT
+ ROUND(MAX(IF(rn=FLOOR(p25),stay_days,NULL)) +
+       (MAX(p25)-FLOOR(MAX(p25)))*
+       (MAX(IF(rn=CEIL(p25),stay_days,NULL))-MAX(IF(rn=FLOOR(p25),stay_days,NULL))),2) AS q1,
+ ROUND(MAX(IF(rn=FLOOR(p50),stay_days,NULL)) +
+       (MAX(p50)-FLOOR(MAX(p50)))*
+       (MAX(IF(rn=CEIL(p50),stay_days,NULL))-MAX(IF(rn=FLOOR(p50),stay_days,NULL))),2) AS median,
+ ROUND(MAX(IF(rn=FLOOR(p75),stay_days,NULL)) +
+       (MAX(p75)-FLOOR(MAX(p75)))*
+       (MAX(IF(rn=CEIL(p75),stay_days,NULL))-MAX(IF(rn=FLOOR(p75),stay_days,NULL))),2) AS q3
+FROM ordered CROSS JOIN positions;
+
+WITH ordered AS (
+ SELECT stay_days, ROW_NUMBER() OVER (ORDER BY stay_days) AS rn,
+        COUNT(*) OVER() AS n
+ FROM AnalyticsClean WHERE stay_days IS NOT NULL
+), positions AS (
+ SELECT 1+(MAX(n)-1)*0.25 AS p25,1+(MAX(n)-1)*0.75 AS p75 FROM ordered
+), quartiles AS (
+ SELECT
+ MAX(IF(rn=FLOOR(p25),stay_days,NULL))+
+ (MAX(p25)-FLOOR(MAX(p25)))*
+ (MAX(IF(rn=CEIL(p25),stay_days,NULL))-MAX(IF(rn=FLOOR(p25),stay_days,NULL))) AS q1,
+ MAX(IF(rn=FLOOR(p75),stay_days,NULL))+
+ (MAX(p75)-FLOOR(MAX(p75)))*
+ (MAX(IF(rn=CEIL(p75),stay_days,NULL))-MAX(IF(rn=FLOOR(p75),stay_days,NULL))) AS q3
+ FROM ordered CROSS JOIN positions
+)
+SELECT a.record_code,a.stay_days,q.q1,q.q3,
+       q.q1-1.5*(q.q3-q.q1) AS lower_fence,
+       q.q3+1.5*(q.q3-q.q1) AS upper_fence
+FROM AnalyticsClean a CROSS JOIN quartiles q
+WHERE a.stay_days IS NOT NULL AND
+      (a.stay_days<q.q1-1.5*(q.q3-q.q1)
+       OR a.stay_days>q.q3+1.5*(q.q3-q.q1));
+
+SELECT department_name, ROUND(AVG(stay_days),2) AS mean_days,
+       DENSE_RANK() OVER(ORDER BY AVG(stay_days) DESC) AS dep_rank
+FROM AnalyticsClean WHERE stay_days IS NOT NULL
+GROUP BY department_name ORDER BY dep_rank,department_name;
+
+SELECT record_code,department_name,treatment_cost,
+       NTILE(4) OVER(ORDER BY treatment_cost DESC,record_code) AS cost_quartile_group
+FROM AnalyticsClean WHERE treatment_cost IS NOT NULL
+ORDER BY cost_quartile_group, treatment_cost DESC;
+
+SELECT record_code,department_name,admission_date,treatment_cost,
+       LAG(treatment_cost) OVER (PARTITION BY department_name
+         ORDER BY admission_date,record_code) AS previous_cost,
+       treatment_cost-LAG(treatment_cost) OVER (PARTITION BY department_name
+         ORDER BY admission_date,record_code) AS cost_change
+FROM AnalyticsClean WHERE admission_date IS NOT NULL
+ORDER BY department_name,admission_date,record_code;
+
+SELECT record_code,department_name,admission_date,stay_days,
+       ROUND(AVG(stay_days) OVER (
+         PARTITION BY department_name ORDER BY admission_date,record_code
+         ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),2) AS moving_avg_3_cases
+FROM AnalyticsClean WHERE admission_date IS NOT NULL
+ORDER BY department_name,admission_date,record_code;
+
+DESCRIBE AnalyticsRaw;
+DESCRIBE AnalyticsClean;
+SELECT COUNT(*) AS raw_rows FROM AnalyticsRaw;
+SELECT COUNT(*) AS cleaned_rows FROM AnalyticsClean;
