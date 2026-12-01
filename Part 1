@@ -1,4 +1,4 @@
-CREATE DATABASE IF NOT EXISTS hospital_lab5 CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE DATABASE hospital_lab5 CHARACTER SET utf8mb4;
 USE hospital_lab5;
 SET NAMES utf8mb4;
 
